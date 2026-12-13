@@ -1134,21 +1134,14 @@ export class PermissionsGatewayService {
     // 3. Privileged Operations (Requires explicit confirmation)
     const privilegedTools: Array<Omit<PolicyActionDefinition, 'riskLevel' | 'requiresConfirmation'>> = [
       {
-        toolName: 'git_push',
-        displayName: 'Push to Remote Repository',
+        toolName: 'github_commit_file',
+        displayName: 'Commit File to GitHub',
         category: 'coding',
-        description: 'Pushes local commits to the remote GitHub repository branch.',
+        description: 'Creates or updates a file in a remote GitHub repository through the GitHub contents API.',
         consequences: [
-          'Commits will be sent to the remote origin.',
-          'May trigger CI/CD pipelines and production deployments.',
+          'Creates a real commit on the selected branch of the remote repository.',
+          'The file takes the new content you approve; undoing it needs another commit or a revert.',
         ],
-      },
-      {
-        toolName: 'commit_changes',
-        displayName: 'Create Git Commit',
-        category: 'coding',
-        description: 'Creates a signed git commit with modified workspace files.',
-        consequences: ['Stages and commits code changes to git history.'],
       },
       {
         toolName: 'run_command',

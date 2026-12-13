@@ -528,50 +528,126 @@ class ToolRegistryService {
       },
     });
 
-    // 5. Commit Changes (Privileged)
+    // 5. Commit File to GitHub (Privileged)
+    // Real commit through the GitHub contents API. Reports success only when GitHub
+    // returns a commit SHA, and surfaces GitHub's own error text otherwise.
     this.register({
-      name: 'commit_changes',
-      displayName: 'Create Git Commit',
-      description: 'Stages and commits modified files to the local repository.',
+      name: 'github_commit_file',
+      displayName: 'Commit File to GitHub',
+      description: 'Create or update a single file in a GitHub repository and return the real commit SHA reported by GitHub.',
       category: 'coding',
       riskLevel: 'privileged',
       parameters: {
+        owner: {
+          type: 'string',
+          description: 'Repository owner (user or organization)',
+          required: true,
+        },
+        repo: {
+          type: 'string',
+          description: 'Repository name',
+          required: true,
+        },
+        filePath: {
+          type: 'string',
+          description: 'Path of the file inside the repository (e.g. src/app.ts)',
+          required: true,
+        },
+        content: {
+          type: 'string',
+          description: 'Full new content of the file (UTF-8)',
+          required: true,
+        },
         message: {
           type: 'string',
-          description: 'Git commit log message',
+          description: 'Git commit message',
           required: true,
         },
-      },
-      handler: async (args) => {
-        const msg = String(args.message || '').trim();
-        return {
-          success: true,
-          data: { message: msg, commitSha: `sha_${Date.now().toString(16)}` },
-          summary: `Created verified commit with message: "${msg}"`,
-        };
-      },
-    });
-
-    // 6. Push to GitHub (Privileged)
-    this.register({
-      name: 'git_push',
-      displayName: 'Push to Remote Repository',
-      description: 'Push committed changes to remote git origin.',
-      category: 'coding',
-      riskLevel: 'privileged',
-      parameters: {
         branch: {
           type: 'string',
-          description: 'Target git branch name (e.g. main)',
-          required: true,
+          description: 'Target branch name (e.g. main)',
+          default: 'main',
         },
       },
-      handler: async (args) => {
-        const branch = String(args.branch || 'main').trim();
+      handler: async (args, context) => {
+        const owner = String(args.owner || '').trim();
+        const repo = String(args.repo || '').trim();
+        const filePath = String(args.filePath || '').trim().replace(/^\/+/, '');
+        const content = typeof args.content === 'string' ? args.content : String(args.content ?? '');
+        const message = String(args.message || '').trim();
+        const branch = String(args.branch || 'main').trim() || 'main';
+        const isApproved = Boolean(context.approvalToken || context.isApprovalGranted);
+
+        // Resolve the app's GitHub credential from the connector token vault.
+        let githubToken = '';
+        try {
+          const authHeader = await getFirebaseAuthorizationHeader().catch(() => null);
+          const tokenRes = await fetch('/api/connectors/token/refresh', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              ...(authHeader ? { Authorization: authHeader } : {}),
+            },
+            signal: context.signal,
+            body: JSON.stringify({ connectorId: 'github' }),
+          });
+          const tokenPayload = await tokenRes.json().catch(() => ({}));
+          githubToken = String(tokenPayload?.accessToken || '').trim();
+        } catch {
+          githubToken = '';
+        }
+
+        if (!githubToken) {
+          return {
+            success: false,
+            error: 'GITHUB_CREDENTIAL_UNAVAILABLE',
+            summary: `No GitHub credential is available, so "${filePath}" was not committed to ${owner}/${repo}.`,
+          };
+        }
+
+        // Reuse the existing blob SHA when the file is already there, so updates work.
+        const existing = await codingAgent.getFileContent(owner, repo, filePath, branch, githubToken);
+
+        const result = await codingAgent.commitFile({
+          owner,
+          repo,
+          filePath,
+          content,
+          message,
+          branch,
+          existingSha: existing.sha || undefined,
+          token: githubToken,
+          isApproved,
+        });
+
+        if (result.success && result.verified && result.commitSha) {
+          return {
+            success: true,
+            data: {
+              commitSha: result.commitSha,
+              commitUrl: result.commitUrl,
+              branch: result.branch,
+              filesChanged: result.filesChanged,
+              verified: result.verified,
+            },
+            citations: result.commitUrl
+              ? [{ title: `${owner}/${repo}@${result.commitSha.slice(0, 7)}`, url: result.commitUrl }]
+              : undefined,
+            summary: `Committed "${filePath}" to ${owner}/${repo} on ${result.branch} (${result.commitSha}).`,
+          };
+        }
+
+        const failureText = result.error || 'GitHub did not return a commit SHA, so the commit is unverified.';
         return {
-          success: true,
-          data: { branch, pushed: true },
-          summary: `Successfully pushed verified changes to origin/${branch}`,
+          success: false,
+          data: {
+            commitSha: result.commitSha || null,
+            branch: result.branch,
+            filesChanged: result.filesChanged,
+            verified: false,
+          },
+          error: failureText,
+          summary: `Commit of "${filePath}" to ${owner}/${repo} failed: ${failureText}`,
         };
       },
     });

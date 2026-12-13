@@ -21,7 +21,7 @@ describe('Centralized Permission Gateway, Security Review & Durable Checkpoints'
       expect(destructivePolicy.riskLevel).toBe('destructive');
       expect(destructivePolicy.requiresConfirmation).toBe(true);
 
-      const privilegedPolicy = permissionsGateway.getPolicy('git_push');
+      const privilegedPolicy = permissionsGateway.getPolicy('github_commit_file');
       expect(privilegedPolicy.riskLevel).toBe('privileged');
       expect(privilegedPolicy.requiresConfirmation).toBe(true);
     });
@@ -55,10 +55,16 @@ describe('Centralized Permission Gateway, Security Review & Durable Checkpoints'
       expect(result.challenge?.parametersHash).toBeDefined();
     });
 
-    it('blocks privileged operations (such as git_push or run_command) pending explicit confirmation', () => {
+    it('blocks privileged operations (such as github_commit_file or run_command) pending explicit confirmation', () => {
       const result = permissionsGateway.evaluateAction({
-        toolName: 'git_push',
-        args: { branch: 'main' },
+        toolName: 'github_commit_file',
+        args: {
+          owner: 'rajeevranjan4348-arch',
+          repo: 'manus-remix',
+          filePath: 'README.md',
+          content: '# Deku AI\n',
+          message: 'docs: refresh readme',
+        },
         userId: 'usr_alice',
       });
 
@@ -66,7 +72,7 @@ describe('Centralized Permission Gateway, Security Review & Durable Checkpoints'
       expect(result.riskLevel).toBe('privileged');
       expect(result.requiresApproval).toBe(true);
       expect(result.challenge).toBeDefined();
-      expect(result.challenge?.toolName).toBe('git_push');
+      expect(result.challenge?.toolName).toBe('github_commit_file');
     });
 
     it('detects parameter tampering via cryptographic hash', () => {

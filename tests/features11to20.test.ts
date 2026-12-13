@@ -36,10 +36,10 @@ describe('Features 11-20: Security, Recovery, Scheduling & Intelligence Test Sui
 
     it('approves pending action and transitions status to approved', () => {
       const action = approvalManager.proposeAction({
-        toolName: 'git_push',
-        title: 'Git Push to main',
-        description: 'Push verified commits to remote repository',
-        parameters: { branch: 'main' },
+        toolName: 'github_commit_file',
+        title: 'Commit README.md to main',
+        description: 'Commit a file to the remote repository',
+        parameters: { owner: 'rajeevranjan4348-arch', repo: 'manus-remix', filePath: 'README.md' },
         riskLevel: 'sensitive',
       });
 

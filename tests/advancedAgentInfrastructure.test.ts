@@ -567,7 +567,7 @@ describe('Features 01–06 Advanced Autonomous Agent Infrastructure', () => {
 
       // 3. Revocation invalidates an approved token before consumption
       const ch2 = await gatewayCold.evaluateActionDurable(
-        { toolName: 'git_push', args: { branch: 'main' }, userId: userA.uid },
+        { toolName: 'github_commit_file', args: { owner: 'rajeevranjan4348-arch', repo: 'manus-remix', filePath: 'README.md', content: '# Deku AI\n', message: 'docs: refresh readme' }, userId: userA.uid },
         { userId: userA.uid },
         auditStore,
       );
@@ -588,7 +588,7 @@ describe('Features 01–06 Advanced Autonomous Agent Infrastructure', () => {
       expect(revokeRes.status).toBe(200);
 
       const verifyRevoked = await gatewayCold.verifyApprovalTokenDurable(
-        { approvalToken: appr2.approvalToken!, toolName: 'git_push', args: { branch: 'main' }, userId: userA.uid },
+        { approvalToken: appr2.approvalToken!, toolName: 'github_commit_file', args: { owner: 'rajeevranjan4348-arch', repo: 'manus-remix', filePath: 'README.md', content: '# Deku AI\n', message: 'docs: refresh readme' }, userId: userA.uid },
         { userId: userA.uid },
         auditStore,
       );
