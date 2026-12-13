@@ -100,6 +100,7 @@ import { getSettings } from '@/lib/settingsStore';
 import { SourceCitations, parseSourcesFromMarkdown, resolveMessageSourcesAndQueries } from './SourceCitations';
 import { WeatherWidgetCard } from './WeatherWidgetCard';
 import { ToolApprovalCard } from './ToolApprovalCard';
+import { AgentToolApprovalPrompt } from './AgentToolApprovalPrompt';
 import { extractWeatherQuery, fetchWeatherByCity, WeatherData } from '@/lib/weatherService';
 import { executeAndLogVoiceCommand, VoiceCommandResult } from '@/lib/voiceCommands';
 import { WorkspaceToolCard } from '../workspace/WorkspaceToolCard';
@@ -3556,6 +3557,7 @@ export function ChatView({
         className="absolute bottom-0 inset-x-0 px-4 pb-3 pt-7 flex flex-col items-center gap-2 z-30 bg-gradient-to-t from-manus-cream via-manus-cream/95 to-transparent dark:from-background dark:via-background/95 dark:to-transparent pointer-events-none"
         style={{ paddingBottom: 'max(12px, env(safe-area-inset-bottom))' }}
       >
+        <AgentToolApprovalPrompt />
         {(isThinkHarder || activeComposerTool === 'create_image' || isDeepResearchMode || isStudyMode) && (
           <div className="pointer-events-auto flex items-center gap-2 flex-wrap max-w-3xl w-full px-2">
             {activeComposerTool === 'create_image' && (

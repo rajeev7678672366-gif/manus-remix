@@ -1078,6 +1078,25 @@ export function SettingsModal({ isOpen, onClose, onBack, initialTab, activeTaskI
 
                   <div className="flex items-center justify-between">
                     <div>
+                      <p className="text-xs text-foreground">Agent Tool Loop (experimental)</p>
+                      <p className="text-[11px] text-muted-foreground">Let chat run tools in steps; risky tools ask first</p>
+                    </div>
+                    <button
+                      onClick={() => updateSetting('enableAgentToolLoop', !settings.enableAgentToolLoop)}
+                      role="switch"
+                      aria-checked={Boolean(settings.enableAgentToolLoop)}
+                      aria-label="Toggle agent tool loop"
+                      className={cn(
+                        "relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none",
+                        settings.enableAgentToolLoop ? "bg-foreground" : "bg-muted"
+                      )}
+                    >
+                      <span className={cn("pointer-events-none inline-block h-4 w-4 rounded-full bg-background shadow-xs transform transition duration-200 ease-in-out", settings.enableAgentToolLoop ? "translate-x-4" : "translate-x-0")} />
+                    </button>
+                  </div>
+
+                  <div className="flex items-center justify-between">
+                    <div>
                       <p className="text-xs text-foreground">Deep Multi-Step Research</p>
                       <p className="text-[11px] text-muted-foreground">Conduct iterative multi-query analysis</p>
                     </div>

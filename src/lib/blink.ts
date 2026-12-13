@@ -69,6 +69,17 @@ const nativeFetch = typeof window !== 'undefined' ? window.fetch.bind(window) : 
 // Track active stream AbortControllers so stopTask / new requests can cancel in-flight streams
 const activeStreamControllers = new Set<AbortController>();
 
+// Other stream owners (the chat tool loop) register here so Stop / Pause / a new
+// send cancels them through the same call.
+const externalStreamAbortHooks = new Set<() => void>();
+
+export function registerStreamAbortHook(hook: () => void): () => void {
+  externalStreamAbortHooks.add(hook);
+  return () => {
+    externalStreamAbortHooks.delete(hook);
+  };
+}
+
 export interface ActiveStreamContext {
   requestId: string;
   taskId?: string | null;
@@ -107,6 +118,11 @@ export function abortActiveAutonomousStreams(): void {
     } catch {}
   }
   activeStreamControllers.clear();
+  for (const hook of Array.from(externalStreamAbortHooks)) {
+    try {
+      hook();
+    } catch {}
+  }
 }
 
 export function createAutonomousStreamResponse(options: any, agentConfig?: any): Response {
@@ -1144,6 +1160,150 @@ export function createAutonomousStreamResponse(options: any, agentConfig?: any):
       'Connection': 'keep-alive',
     },
   });
+}
+
+// ---------------------------------------------------------------------------
+// Client-owned tool loop transport.
+//
+// One turn = one POST to /api/gemini/stream (falling back to the Netlify
+// function), with the client's whitelisted tool declarations and the results
+// gathered so far. This is deliberately separate from
+// createAutonomousStreamResponse: it reports raw frames to the loop that owns
+// the turn instead of driving the chat stream, so the single-shot path is
+// untouched when the tool loop is off.
+// ---------------------------------------------------------------------------
+
+export interface AgentTurnToolDeclaration {
+  name: string;
+  description: string;
+  parameters: Record<string, any>;
+}
+
+export interface AgentTurnToolResult {
+  name: string;
+  callId?: string;
+  args?: Record<string, unknown>;
+  result: string;
+  isError?: boolean;
+}
+
+export interface AgentTurnRequest {
+  requestId: string;
+  taskId?: string;
+  messages: Array<{ role: 'user' | 'assistant'; content: string }>;
+  prompt: string;
+  internalContext?: string[];
+  model?: string;
+  mode?: 'chat' | 'work';
+  tools?: AgentTurnToolDeclaration[];
+  toolResults?: AgentTurnToolResult[];
+}
+
+export interface AgentTurnOutcome {
+  ok: boolean;
+  status: number;
+  error?: string;
+}
+
+export async function postAgentToolTurn(
+  request: AgentTurnRequest,
+  options: { signal?: AbortSignal; onFrame?: (frame: any) => void } = {}
+): Promise<AgentTurnOutcome> {
+  const payload = JSON.stringify({
+    requestId: request.requestId,
+    taskId: request.taskId || request.requestId,
+    messages: request.messages,
+    prompt: request.prompt,
+    ...(request.internalContext && request.internalContext.length > 0
+      ? { internalContext: request.internalContext }
+      : {}),
+    ...(request.model ? { model: request.model } : {}),
+    ...(request.mode ? { mode: request.mode } : {}),
+    ...(request.tools && request.tools.length > 0 ? { tools: request.tools } : {}),
+    ...(request.toolResults && request.toolResults.length > 0 ? { toolResults: request.toolResults } : {}),
+  });
+
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  const authHeader = await getFirebaseAuthorizationHeader().catch(() => null);
+  if (authHeader) headers.Authorization = authHeader;
+
+  const postTo = (url: string) =>
+    fetch(url, {
+      method: 'POST',
+      headers,
+      signal: options.signal,
+      body: payload,
+    });
+
+  let res = await postTo('/api/gemini/stream');
+
+  if (res.status === 401 && typeof window !== 'undefined' && !options.signal?.aborted) {
+    const refreshedHeader = await getFirebaseAuthorizationHeader(true).catch(() => null);
+    if (refreshedHeader && refreshedHeader !== headers.Authorization) {
+      headers.Authorization = refreshedHeader;
+      try { await res.body?.cancel(); } catch {}
+      res = await postTo('/api/gemini/stream');
+    }
+  }
+
+  const contentType = (res.headers?.get?.('content-type') || '').toLowerCase();
+  if ((res.status === 404 || contentType.includes('text/html')) && !options.signal?.aborted) {
+    try { await res.body?.cancel(); } catch {}
+    try {
+      const fallbackRes = await postTo('/.netlify/functions/agent');
+      if (typeof fallbackRes.status === 'number') res = fallbackRes;
+    } catch {
+      // Keep the original response when the direct function call fails.
+    }
+  }
+
+  if (!res.ok) {
+    let message = `AI endpoint returned HTTP ${res.status}`;
+    try {
+      const errorPayload = await res.json();
+      if (typeof errorPayload?.error === 'string' && errorPayload.error.trim()) {
+        message = errorPayload.error.trim();
+      }
+    } catch {}
+    return { ok: false, status: res.status, error: message };
+  }
+
+  if (!res.body) {
+    return { ok: false, status: res.status, error: 'The AI endpoint returned an empty stream.' };
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+
+  const handleLine = (rawLine: string) => {
+    const line = rawLine.trim();
+    if (!line || line.startsWith(':') || !line.startsWith('data:')) return;
+    const dataStr = line.slice(5).trim();
+    if (!dataStr || dataStr === '[DONE]') return;
+    try {
+      options.onFrame?.(JSON.parse(dataStr));
+    } catch {
+      // Ignore partial JSON frames rather than failing the turn.
+    }
+  };
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split('\n');
+      buffer = lines.pop() || '';
+      for (const line of lines) handleLine(line);
+    }
+    buffer += decoder.decode();
+    if (buffer.trim()) handleLine(buffer);
+  } finally {
+    try { reader.releaseLock(); } catch {}
+  }
+
+  return { ok: true, status: res.status };
 }
 
 // Monkey-patch Agent stream/generate to ensure resilient operation in AI Studio

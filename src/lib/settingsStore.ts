@@ -114,6 +114,7 @@ export const DEFAULT_SETTINGS: UserSettings = {
 
   // Security, Authorization & Permissions
   toolApprovalPolicy: 'ask_sensitive',
+  enableAgentToolLoop: false,
   enableBackgroundNotifications: true,
   enablePhoneCommands: true,
 
@@ -293,6 +294,14 @@ export function recordVoiceCommandHistory(entry: {
 export function clearVoiceCommandHistory(): VoiceCommandHistoryEntry[] {
   saveSettings({ voiceCommandHistory: [] });
   return [];
+}
+
+/**
+ * Chat tool loop gate. Defaults to off so the single-shot streaming path runs
+ * exactly as before unless the user turns the experiment on in Settings.
+ */
+export function isAgentToolLoopEnabled(): boolean {
+  return getSettings().enableAgentToolLoop === true;
 }
 
 export const settingsStore = {

@@ -1,4 +1,5 @@
 import { GoogleGenAI, ThinkingLevel } from '@google/genai';
+import type { Content, FunctionDeclaration } from '@google/genai';
 import {
   buildRealtimeTemporalSystemBlock,
   getLiveTemporalContext,
@@ -75,6 +76,157 @@ const jsonResponse = (data: any, status = 200, requestId?: string) => new Respon
   status,
   headers: buildApiSecurityHeaders(requestId || resolveCorrelationId(() => null)),
 });
+
+// ---------------------------------------------------------------------------
+// Client-owned tool loop bridge.
+//
+// The client runs the loop (toolRegistry.executeTool + approval gates). This
+// function is stateless: it accepts the client's already-whitelisted tool
+// declarations plus the tool results gathered so far, maps them onto Gemini
+// functionDeclarations / functionResponse parts, and reports any functionCalls
+// the model predicts as `tool-call` SSE frames instead of text.
+// ---------------------------------------------------------------------------
+const MAX_CLIENT_TOOL_DECLARATIONS = 24;
+const MAX_CLIENT_TOOL_RESULTS = 24;
+const MAX_CLIENT_TOOL_DESCRIPTION_CHARS = 1200;
+const MAX_CLIENT_TOOL_RESULT_CHARS = 12000;
+const CLIENT_TOOL_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_.:-]{0,63}$/;
+const CLIENT_TOOL_PARAM_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
+const ALLOWED_CLIENT_SCHEMA_TYPES = new Set(['string', 'number', 'integer', 'boolean', 'object', 'array']);
+
+function sanitizeClientToolSchema(raw: unknown, depth: number): Record<string, unknown> | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const src = raw as Record<string, unknown>;
+  const rawType = typeof src.type === 'string' ? src.type.toLowerCase() : '';
+  const type = ALLOWED_CLIENT_SCHEMA_TYPES.has(rawType) ? rawType : 'string';
+  const out: Record<string, unknown> = { type };
+
+  if (typeof src.description === 'string' && src.description.trim()) {
+    out.description = src.description.trim().slice(0, 400);
+  }
+  if (Array.isArray(src.enum)) {
+    const values = src.enum
+      .filter((value) => typeof value === 'string' || typeof value === 'number')
+      .slice(0, 24)
+      .map((value) => String(value));
+    if (values.length > 0) out.enum = values;
+  }
+
+  // Gemini's Schema is a strict OpenAPI subset: `default`, `additionalProperties`
+  // and friends are dropped here rather than rejected at request time.
+  if (depth < 3 && type === 'object') {
+    const rawProps = src.properties && typeof src.properties === 'object' && !Array.isArray(src.properties)
+      ? (src.properties as Record<string, unknown>)
+      : null;
+    if (rawProps) {
+      const properties: Record<string, unknown> = {};
+      for (const [key, value] of Object.entries(rawProps).slice(0, 24)) {
+        if (!CLIENT_TOOL_PARAM_NAME_PATTERN.test(key)) continue;
+        const cleaned = sanitizeClientToolSchema(value, depth + 1);
+        if (cleaned) properties[key] = cleaned;
+      }
+      out.properties = properties;
+      if (Array.isArray(src.required)) {
+        const required = src.required
+          .filter((key): key is string => typeof key === 'string' && Boolean(properties[key]))
+          .slice(0, 24);
+        if (required.length > 0) out.required = required;
+      }
+    }
+  }
+  if (depth < 3 && type === 'array') {
+    const items = sanitizeClientToolSchema(src.items, depth + 1);
+    if (items) out.items = items;
+  }
+
+  return out;
+}
+
+export function buildClientFunctionDeclarations(rawTools: unknown): FunctionDeclaration[] {
+  if (!Array.isArray(rawTools)) return [];
+  const seen = new Set<string>();
+  const declarations: FunctionDeclaration[] = [];
+
+  for (const item of rawTools.slice(0, MAX_CLIENT_TOOL_DECLARATIONS)) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const tool = item as Record<string, unknown>;
+    const name = typeof tool.name === 'string' ? tool.name.trim() : '';
+    if (!CLIENT_TOOL_NAME_PATTERN.test(name) || seen.has(name)) continue;
+    seen.add(name);
+
+    const description =
+      typeof tool.description === 'string' && tool.description.trim()
+        ? tool.description.trim().slice(0, MAX_CLIENT_TOOL_DESCRIPTION_CHARS)
+        : `Execute the ${name} tool.`;
+
+    const rawParameters = tool.parameters && typeof tool.parameters === 'object' && !Array.isArray(tool.parameters)
+      ? (tool.parameters as Record<string, unknown>)
+      : {};
+    const propertiesSource = rawParameters.properties && typeof rawParameters.properties === 'object'
+      ? rawParameters.properties
+      : rawParameters;
+    const parameters = sanitizeClientToolSchema(
+      { type: 'object', properties: propertiesSource, required: rawParameters.required },
+      0
+    );
+
+    declarations.push({ name, description, ...(parameters ? { parameters: parameters as any } : {}) });
+  }
+
+  return declarations;
+}
+
+export function buildClientToolResultContents(rawResults: unknown): Content[] {
+  if (!Array.isArray(rawResults)) return [];
+  const contents: Content[] = [];
+
+  for (const item of rawResults.slice(0, MAX_CLIENT_TOOL_RESULTS)) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const entry = item as Record<string, unknown>;
+    const name = typeof entry.name === 'string' ? entry.name.trim() : '';
+    if (!CLIENT_TOOL_NAME_PATTERN.test(name)) continue;
+
+    const callId = typeof entry.callId === 'string' && entry.callId.trim()
+      ? entry.callId.trim().slice(0, 120)
+      : undefined;
+    const args = entry.args && typeof entry.args === 'object' && !Array.isArray(entry.args)
+      ? (entry.args as Record<string, unknown>)
+      : {};
+
+    let resultText = '';
+    if (typeof entry.result === 'string') {
+      resultText = entry.result;
+    } else {
+      try {
+        resultText = JSON.stringify(entry.result ?? null);
+      } catch {
+        resultText = '';
+      }
+    }
+
+    contents.push({
+      role: 'model',
+      parts: [{ functionCall: { name, args, ...(callId ? { id: callId } : {}) } }],
+    });
+    contents.push({
+      role: 'user',
+      parts: [
+        {
+          functionResponse: {
+            name,
+            ...(callId ? { id: callId } : {}),
+            response: {
+              result: String(resultText || '').slice(0, MAX_CLIENT_TOOL_RESULT_CHARS),
+              ...(entry.isError ? { isError: true } : {}),
+            },
+          },
+        },
+      ],
+    });
+  }
+
+  return contents;
+}
 
 export default async (req: Request) => {
   const correlationId = resolveCorrelationId((name) => req.headers.get(name));
@@ -169,6 +321,19 @@ export default async (req: Request) => {
         return jsonResponse({ error: 'Each message must have role (user|assistant|system) and content under 500,000 characters.', code: 'INVALID_MESSAGE_ITEM', requestId: correlationId }, 400, correlationId);
       }
     }
+  }
+
+  if (body.tools !== undefined && !Array.isArray(body.tools)) {
+    return jsonResponse({ error: 'Tools must be an array of function declarations.', code: 'INVALID_TOOLS', requestId: correlationId }, 400, correlationId);
+  }
+  if (Array.isArray(body.tools) && body.tools.length > MAX_CLIENT_TOOL_DECLARATIONS) {
+    return jsonResponse({ error: `At most ${MAX_CLIENT_TOOL_DECLARATIONS} tool declarations are accepted per request.`, code: 'INVALID_TOOLS', requestId: correlationId }, 400, correlationId);
+  }
+  if (body.toolResults !== undefined && !Array.isArray(body.toolResults)) {
+    return jsonResponse({ error: 'toolResults must be an array.', code: 'INVALID_TOOL_RESULTS', requestId: correlationId }, 400, correlationId);
+  }
+  if (Array.isArray(body.toolResults) && body.toolResults.length > MAX_CLIENT_TOOL_RESULTS) {
+    return jsonResponse({ error: `At most ${MAX_CLIENT_TOOL_RESULTS} tool results are accepted per request.`, code: 'INVALID_TOOL_RESULTS', requestId: correlationId }, 400, correlationId);
   }
 
   const requestId = typeof body.requestId === 'string' && body.requestId.trim()
@@ -857,6 +1022,14 @@ export default async (req: Request) => {
       });
     }
 
+    // Client-owned tool loop: the client filtered these declarations to its
+    // whitelist; results gathered so far are replayed as functionResponse parts.
+    const clientToolDeclarations = buildClientFunctionDeclarations(body.tools);
+    const clientToolResultContents = buildClientToolResultContents(body.toolResults);
+    if (clientToolResultContents.length > 0) {
+      contents.push(...clientToolResultContents);
+    }
+
     if (ai) {
       const encoder = new TextEncoder();
       const stream = new ReadableStream({
@@ -864,6 +1037,8 @@ export default async (req: Request) => {
           const sources = new Map<string, string>();
           for (const [url, title] of externalSources) sources.set(url, title);
           let hasEmittedText = false;
+          let emittedToolCallFrames = 0;
+          let toolCallTurnFinalized = false;
           let streamClosed = false;
 
           const safeEnqueue = (payload: string) => {
@@ -904,7 +1079,9 @@ export default async (req: Request) => {
 
           try {
             const needsModelSearchGrounding = useGoogleSearch && externalSources.size === 0 && !realtimeSnapshot?.directFallbackMarkdown;
-            const toolConfigs = needsModelSearchGrounding ? [{ tools: [{ googleSearch: {} }] }, {}] : [{}];
+            const toolConfigs = clientToolDeclarations.length > 0
+              ? [{ tools: [{ functionDeclarations: clientToolDeclarations }] }, {}]
+              : needsModelSearchGrounding ? [{ tools: [{ googleSearch: {} }] }, {}] : [{}];
 
             modelLoop: for (const model of candidateModels) {
               if (req.signal?.aborted) break modelLoop;
@@ -989,6 +1166,27 @@ export default async (req: Request) => {
                       if ((chunk as any)?.usageMetadata) {
                         latestUsageMetadata = (chunk as any).usageMetadata;
                       }
+
+                      // Function-call turn: surface each prediction as a tool-call
+                      // frame and emit no text for this turn.
+                      const predictedCalls = (chunk as any)?.functionCalls;
+                      if (Array.isArray(predictedCalls) && predictedCalls.length > 0) {
+                        for (const predictedCall of predictedCalls) {
+                          const callName = typeof predictedCall?.name === 'string' ? predictedCall.name.trim() : '';
+                          if (!callName) continue;
+                          const callId = typeof predictedCall?.id === 'string' && predictedCall.id.trim()
+                            ? predictedCall.id.trim()
+                            : `call_${Date.now()}_${emittedToolCallFrames + 1}`;
+                          const callArgs = predictedCall?.args && typeof predictedCall.args === 'object'
+                            ? predictedCall.args
+                            : {};
+                          emittedToolCallFrames += 1;
+                          safeEnqueue(
+                            `data: ${JSON.stringify({ type: 'tool-call', callId, name: callName, args: callArgs, requestId })}\n\n`
+                          );
+                        }
+                        continue;
+                      }
                       const text = chunk.text;
                       if (text) {
                         const sanitizedChunk = streamSanitizer.push(text);
@@ -1027,6 +1225,34 @@ export default async (req: Request) => {
                       safeEnqueue(`data: ${JSON.stringify({ type: 'text-delta', delta: trailingFiltered, textDelta: trailingFiltered, requestId })}\n\n`);
                     }
 
+                    if (emittedToolCallFrames > 0 && !hasEmittedText) {
+                      // Tool-call turn: finish cleanly so the client can run the tools
+                      // and come back, instead of falling through to a text fallback.
+                      geminiCircuitBreaker.recordSuccess();
+                      recoveryTelemetry.record({ component: 'gemini', action: 'provider_recovered', outcome: 'success', requestId });
+                      if (latestUsageMetadata) {
+                        const promptTokens = Number(latestUsageMetadata.promptTokenCount) || 0;
+                        const completionTokens = Number(latestUsageMetadata.candidatesTokenCount) || 0;
+                        const thoughtTokens = Number(latestUsageMetadata.thoughtsTokenCount) || 0;
+                        const totalTokens = Number(latestUsageMetadata.totalTokenCount) || (promptTokens + completionTokens + thoughtTokens);
+                        capturedUsage = {
+                          promptTokens,
+                          completionTokens,
+                          thoughtTokens,
+                          totalTokens,
+                          model,
+                          source: Number(latestUsageMetadata.totalTokenCount) > 0 ? 'exact' : 'estimated',
+                        };
+                      }
+                      modelHandle.complete(`Requested ${emittedToolCallFrames} tool call(s) from ${model}`);
+                      safeEnqueue(
+                        `data: ${JSON.stringify({ type: 'finish', finishReason: 'tool_call', requestId, durationMs: Math.max(1, Date.now() - waterfallStartMs), toolCallCount: emittedToolCallFrames, ...(capturedUsage ? { usage: capturedUsage } : {}) })}\n\n`
+                      );
+                      safeEnqueue('data: [DONE]\n\n');
+                      toolCallTurnFinalized = true;
+                      break modelLoop;
+                    }
+
                     geminiCircuitBreaker.recordSuccess();
                     recoveryTelemetry.record({ component: 'gemini', action: 'provider_recovered', outcome: 'success', requestId });
                     if (hasEmittedText) {
@@ -1057,6 +1283,15 @@ export default async (req: Request) => {
                   } catch (err: any) {
                     if (req.signal?.aborted) {
                       modelHandle.cancel('Generation cancelled by client');
+                      break modelLoop;
+                    }
+                    if (emittedToolCallFrames > 0) {
+                      modelHandle.complete(`Requested ${emittedToolCallFrames} tool call(s) before stream interruption`);
+                      safeEnqueue(
+                        `data: ${JSON.stringify({ type: 'finish', finishReason: 'tool_call', requestId, durationMs: Math.max(1, Date.now() - waterfallStartMs), toolCallCount: emittedToolCallFrames, ...(capturedUsage ? { usage: capturedUsage } : {}) })}\n\n`
+                      );
+                      safeEnqueue('data: [DONE]\n\n');
+                      toolCallTurnFinalized = true;
                       break modelLoop;
                     }
                     if (hasEmittedText && charCount > 0) {
@@ -1119,7 +1354,7 @@ export default async (req: Request) => {
               }
             }
 
-            if (!hasEmittedText && !req.signal?.aborted) {
+            if (!hasEmittedText && !toolCallTurnFinalized && !req.signal?.aborted) {
               capturedExecutionMetadata = buildUnavailableExecutionMetadata({
                 requestedModel: requestedRoute.requestedRaw,
                 runtimeSource: 'local-fallback',
@@ -1132,7 +1367,7 @@ export default async (req: Request) => {
               hasEmittedText = true;
             }
 
-            if (useGoogleSearch && sources.size > 0 && hasEmittedText && !req.signal?.aborted) {
+            if (useGoogleSearch && sources.size > 0 && hasEmittedText && !toolCallTurnFinalized && !req.signal?.aborted) {
               const sourceMarkdown = '\n\n**Sources**\n' + Array.from(sources.entries())
                 .slice(0, 8)
                 .map(([url, title]) => `- [${title.replace(/[\[\]]/g, '')}](${url})`)
@@ -1142,13 +1377,15 @@ export default async (req: Request) => {
 
             const durationMs = Math.max(1, Date.now() - waterfallStartMs);
             const finalExecutionMetadata = sanitizeExecutionMetadata(capturedExecutionMetadata);
-            safeEnqueue(`data: ${JSON.stringify({ type: 'finish', finishReason: 'stop', requestId, durationMs, executionMetadata: finalExecutionMetadata, ...(capturedUsage ? { usage: capturedUsage } : {}) })}\n\n`);
-            safeEnqueue('data: [DONE]\n\n');
+            if (!toolCallTurnFinalized) {
+              safeEnqueue(`data: ${JSON.stringify({ type: 'finish', finishReason: 'stop', requestId, durationMs, executionMetadata: finalExecutionMetadata, ...(capturedUsage ? { usage: capturedUsage } : {}) })}\n\n`);
+              safeEnqueue('data: [DONE]\n\n');
+            }
           } catch (err: any) {
             try {
               const durationMs = Math.max(1, Date.now() - waterfallStartMs);
               const finalExecutionMetadata = sanitizeExecutionMetadata(capturedExecutionMetadata);
-              if (!hasEmittedText && !req.signal?.aborted) {
+              if (!hasEmittedText && !toolCallTurnFinalized && !req.signal?.aborted) {
                 const fallback = buildFallbackAnswer(latestUserText, configuredModelId, realtimeSnapshot, collectedInternalContextBlocks);
                 safeEnqueue(`data: ${JSON.stringify({ type: 'text-delta', delta: fallback, textDelta: fallback, requestId })}\n\n`);
                 safeEnqueue(`data: ${JSON.stringify({ type: 'finish', finishReason: 'stop', requestId, durationMs, executionMetadata: finalExecutionMetadata })}\n\n`);

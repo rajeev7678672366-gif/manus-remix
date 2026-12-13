@@ -14,6 +14,8 @@ import {
 } from '@/lib/responseSanitizer';
 import type { Sandbox } from '@blinkdotnew/sdk';
 import { getSettings, playNotificationSound } from '@/lib/settingsStore';
+import { isAgentToolLoopEnabled } from '@/lib/settingsStore';
+import { runAgentLoop } from '@/lib/agentLoop';
 import { speakCleanHumanVoice } from '@/lib/speechSynthesis';
 import { sendBackgroundNotification } from '@/lib/permissionsManager';
 import { emitRobotEvent } from '@/hooks/useRobotStateController';
@@ -1199,7 +1201,143 @@ export function useAgentTask() {
   // Keep messagesRef synchronized on every render so turn boundaries are always accurate
   messagesRef.current = messages;
 
+  // Chat tool loop (flag-gated). The loop owns the turn: it reports text through
+  // the same window events the single-shot path uses so ChatView renders it the
+  // same way, then the assistant message is finalized once at the end.
+  const toolLoopAbortRef = useRef<AbortController | null>(null);
+
+  const runToolLoopTurn = useCallback(async (promptText: string, reqId: number): Promise<boolean> => {
+    const activeId = currentTaskIdRef.current || taskId;
+    const streamReqId = activeStreamRequestIdRef.current || `req_loop_${Date.now()}_${reqId}`;
+    const activeUserId = auth?.currentUser?.uid || user?.id || 'usr_manus_default';
+    const loopModel = resolveAgentModelForSelection(getSelectedModelId());
+
+    const historyToSend = persistentMessagesRef.current
+      .filter(m => m && (m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string' && m.content.trim())
+      .map(m => ({ role: m.role as 'user' | 'assistant', content: m.content.trim() }));
+    if (historyToSend.length === 0) {
+      historyToSend.push({ role: 'user', content: promptText });
+    }
+
+    const activeCtx = getActiveStreamContext();
+    const controller = new AbortController();
+    toolLoopAbortRef.current = controller;
+
+    const loopStartedAt = Date.now();
+    let firstTokenAt: number | null = null;
+    let announcedStart = false;
+
+    taskMetricsStore.recordTurnStart({
+      taskId: activeId,
+      requestId: streamReqId,
+      promptText,
+      startedAt: loopStartedAt,
+      model: loopModel,
+    });
+
+    try {
+      const result = await runAgentLoop({
+        prompt: promptText,
+        userId: activeUserId,
+        taskId: activeId,
+        conversationId: activeId,
+        messages: historyToSend,
+        internalContext: activeCtx?.internalContext,
+        model: loopModel,
+        mode: currentTaskRef.current?.options?.mode === 'work' ? 'work' : 'chat',
+        maxSteps: 6,
+        signal: controller.signal,
+        onEvent: (event) => {
+          if (event.type === 'text-delta') {
+            if (!announcedStart) {
+              announcedStart = true;
+              window.dispatchEvent(new CustomEvent('manus_stream_started', { detail: { requestId: streamReqId } }));
+            }
+            if (firstTokenAt === null) {
+              firstTokenAt = Date.now();
+              taskMetricsStore.recordFirstToken({ taskId: activeId, requestId: streamReqId, at: firstTokenAt });
+            }
+            liveStreamTextRef.current = event.text;
+            window.dispatchEvent(new CustomEvent('manus_stream_delta', {
+              detail: { requestId: streamReqId, delta: event.delta, text: event.text },
+            }));
+          } else if (event.type === 'step-start' || event.type === 'tool-call') {
+            setPhase('tool-calling');
+          }
+        },
+      });
+
+      if (activeRequestIdRef.current !== reqId) {
+        return true;
+      }
+
+      const loopDurationMs = Math.max(1, Date.now() - loopStartedAt);
+      const hasAnswer = Boolean(result.finalText);
+
+      window.dispatchEvent(new CustomEvent('manus_stream_done', {
+        detail: {
+          requestId: streamReqId,
+          text: result.finalText,
+          finishReason: hasAnswer ? 'stop' : 'error',
+          toolLoop: {
+            finishReason: result.finishReason,
+            steps: result.steps.length,
+            wallClockMs: result.wallClockMs,
+            usage: result.usage,
+          },
+        },
+      }));
+
+      if (hasAnswer) {
+        taskMetricsStore.recordTurnComplete({
+          taskId: activeId,
+          requestId: streamReqId,
+          promptText,
+          responseText: result.finalText,
+          usage: result.usage,
+          durationMs: loopDurationMs,
+          ttftMs: firstTokenAt !== null ? Math.max(1, firstTokenAt - loopStartedAt) : undefined,
+          model: result.usage?.model || loopModel,
+        });
+        finalizeRequestTurn(reqId, activeId, result.finalText, {
+          toolLoop: {
+            finishReason: result.finishReason,
+            steps: result.steps,
+            toolNames: result.toolNames,
+            wallClockMs: result.wallClockMs,
+            usage: result.usage,
+          },
+        });
+      } else {
+        lastStreamFinishReasonRef.current = 'error';
+        lastStreamErrorRef.current = result.error
+          || 'The tool loop finished without an answer. Please try again.';
+      }
+      return true;
+    } catch (error) {
+      console.warn('[AgentLoop] Tool loop turn failed:', error);
+      if (activeRequestIdRef.current === reqId) {
+        lastStreamFinishReasonRef.current = 'error';
+        lastStreamErrorRef.current = error instanceof Error && error.message
+          ? error.message
+          : 'The tool loop could not complete this request.';
+      }
+      return true;
+    } finally {
+      if (toolLoopAbortRef.current === controller) {
+        toolLoopAbortRef.current = null;
+      }
+    }
+  }, [taskId, user, finalizeRequestTurn]);
+
   const executeReliableAgentTurn = useCallback(async (promptText: string, reqId: number) => {
+    // Flag-gated: with the tool loop on, the client runs the loop instead of the
+    // single-shot streaming call. With it off this branch is never entered.
+    if (isAgentToolLoopEnabled()) {
+      await runToolLoopTurn(promptText, reqId);
+      return;
+    }
+
     try {
       await agentSendMessageRef.current(promptText);
     } catch (sdkErr) {

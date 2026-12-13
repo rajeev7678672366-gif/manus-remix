@@ -69,6 +69,8 @@ export interface UserSettings {
 
   // Security, Authorization & Permissions
   toolApprovalPolicy?: 'ask_all' | 'ask_sensitive' | 'auto_approve';
+  /** Experimental: let the chat model call tools in a client-owned loop (default off). */
+  enableAgentToolLoop?: boolean;
   enableBackgroundNotifications?: boolean;
   enablePhoneCommands?: boolean;
 
