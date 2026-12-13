@@ -462,8 +462,12 @@ export function getActivePerformanceProfile(): PerformanceProfile {
 
 export function applyPerformanceProfileToDOM(profile: PerformanceProfile = getActivePerformanceProfile()): PerformanceProfile {
   if (typeof document !== 'undefined' && document.documentElement) {
-    document.documentElement.dataset.perfMode = profile;
-    document.documentElement.dataset.ultraLite = profile === 'ultra-lite' ? 'true' : 'false';
+    const root = document.documentElement;
+    const ultraLiteFlag = profile === 'ultra-lite' ? 'true' : 'false';
+    // index.html already sets these before first paint on the common path, so only write when
+    // the value actually differs: a redundant setAttribute still invalidates style.
+    if (root.dataset.perfMode !== profile) root.dataset.perfMode = profile;
+    if (root.dataset.ultraLite !== ultraLiteFlag) root.dataset.ultraLite = ultraLiteFlag;
   }
   return profile;
 }

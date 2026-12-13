@@ -138,6 +138,25 @@ export function preloadProjectModals(): void {
 let workspaceWarmupScheduled = false;
 
 /**
+ * True on devices where background preloading costs more than it saves: 2GB-class phones,
+ * low core counts, Data Saver, and 2G/3G links. Warmup work competes with the first tap
+ * on exactly these devices, so they only get the chat view, and only at genuine idle.
+ */
+function isWarmupConstrained(): boolean {
+  if (typeof navigator === 'undefined') return true;
+  const nav = navigator as any;
+  const conn = nav.connection || nav.mozConnection || nav.webkitConnection || {};
+  if (conn.saveData) return true;
+  const effectiveType = String(conn.effectiveType || '');
+  if (effectiveType === 'slow-2g' || effectiveType === '2g' || effectiveType === '3g') return true;
+  const deviceMemory = Number(nav.deviceMemory);
+  if (Number.isFinite(deviceMemory) && deviceMemory > 0 && deviceMemory <= 2) return true;
+  const cores = Number(nav.hardwareConcurrency);
+  if (Number.isFinite(cores) && cores > 0 && cores <= 4) return true;
+  return false;
+}
+
+/**
  * Warms high-frequency workspace chunks in the background right after first paint
  * so opening Chat, Connectors, Plugins, History, Settings, Analytics, or Projects
  * feels completely instantaneous on the very first click/tap.
@@ -146,10 +165,18 @@ export function scheduleWorkspaceWarmup(): void {
   if (workspaceWarmupScheduled || typeof window === 'undefined') return;
   workspaceWarmupScheduled = true;
 
-  const conn = (navigator as any)?.connection;
-  if (conn?.saveData) {
-    // On Data Saver connections, only pre-warm the core chat view
-    window.setTimeout(() => preloadChatView(), 120);
+  const ric = (window as any).requestIdleCallback as
+    | ((cb: () => void, opts?: { timeout: number }) => number)
+    | undefined;
+
+  if (isWarmupConstrained()) {
+    // Constrained device: warm only the chat view, and only once the browser is genuinely
+    // idle, so no preload competes with the landing page's first interaction.
+    if (typeof ric === 'function') {
+      ric(() => preloadChatView(), { timeout: 4000 });
+    } else {
+      window.setTimeout(() => preloadChatView(), 2500);
+    }
     return;
   }
 
@@ -164,10 +191,6 @@ export function scheduleWorkspaceWarmup(): void {
     preloadTagAnalyticsModal();
     preloadProjectModals();
   };
-
-  const ric = (window as any).requestIdleCallback as
-    | ((cb: () => void, opts?: { timeout: number }) => number)
-    | undefined;
 
   if (typeof ric === 'function') {
     ric(

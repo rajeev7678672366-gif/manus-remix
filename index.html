@@ -341,6 +341,28 @@
         } catch (_) {}
       })();
 
+      // Apply the saved performance profile before first paint. Without this the whole
+      // document renders with full effects and then re-styles when React mounts (~2s in on a
+      // slow phone), which costs a full style recalc and repaint. Mirrors
+      // getActivePerformanceProfile() in src/lib/performanceEngine.ts; when that function would
+      // fall back to hardware detection, this leaves the attribute unset and lets it decide.
+      (function () {
+        try {
+          var mode = window.localStorage.getItem('manus_performance_profile_mode');
+          var ultraRaw = window.localStorage.getItem('manus_ultra_lite_mode');
+          var manualUltra = ultraRaw === null ? true : ultraRaw === 'true';
+          var profile = null;
+          if (mode === 'ultra-lite' || manualUltra) profile = 'ultra-lite';
+          else if (mode === 'saver') profile = 'saver';
+          else if (mode === 'balanced') profile = 'balanced';
+          if (profile) {
+            var root = document.documentElement;
+            root.setAttribute('data-perf-mode', profile);
+            root.setAttribute('data-ultra-lite', profile === 'ultra-lite' ? 'true' : 'false');
+          }
+        } catch (_) {}
+      })();
+
       // Ultra-fast boot loader dismiss controller
       (function () {
         var dismissed = false;

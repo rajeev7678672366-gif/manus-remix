@@ -5,7 +5,27 @@ import { cn } from '@/lib/utils';
 import { hasActiveTextSelection } from '@/lib/clipboard';
 import { useUltraLiteImage } from '@/hooks/useUltraLiteImage';
 import { CodeBlock } from './CodeBlock';
-import { ThreeSceneViewer } from '@/components/three/ThreeSceneViewer';
+// Three.js (~960KB of vendor code) is only needed when a response actually contains a 3D
+// scene block, so it loads on demand instead of with every chat open.
+const ThreeSceneViewer = React.lazy(() =>
+  import('@/components/three/ThreeSceneViewer').then((module) => ({
+    default: module.ThreeSceneViewer,
+  }))
+);
+
+/**
+ * Reserves the same box the viewer occupies while its chunk loads, so a 3D block never
+ * causes a layout shift or a visible placeholder card.
+ */
+function ThreeSceneViewerFrame() {
+  return (
+    <div
+      aria-busy="true"
+      data-testid="threejs-studio-pbr-viewer-skeleton"
+      className="relative w-full rounded-2xl border border-[#262626] bg-[#080a0f] text-[#f5f5f7] overflow-hidden shadow-2xl select-none my-4 h-[480px] sm:h-[540px]"
+    />
+  );
+}
 import { parseProcedural3DSceneCodeFence } from '@/lib/threeSceneSpec';
 import {
   EditorialImageMosaic,
@@ -207,7 +227,11 @@ function MarkdownPreBlock({ children }: React.HTMLAttributes<HTMLPreElement>) {
     );
     if (isThreeSceneFence) {
       const sceneSpec = parseProcedural3DSceneCodeFence(rawText);
-      return <ThreeSceneViewer initialSpec={sceneSpec} />;
+      return (
+        <React.Suspense fallback={<ThreeSceneViewerFrame />}>
+          <ThreeSceneViewer initialSpec={sceneSpec} />
+        </React.Suspense>
+      );
     }
 
     const langMatch = className.match(/language-([a-zA-Z0-9_+-]+)/i);
@@ -266,7 +290,11 @@ function MarkdownCodeElement(
     );
     if (isThreeSceneFence) {
       const sceneSpec = parseProcedural3DSceneCodeFence(text);
-      return <ThreeSceneViewer initialSpec={sceneSpec} />;
+      return (
+        <React.Suspense fallback={<ThreeSceneViewerFrame />}>
+          <ThreeSceneViewer initialSpec={sceneSpec} />
+        </React.Suspense>
+      );
     }
     const langMatch = (className || '').match(/language-([a-zA-Z0-9_+-]+)/i);
     if (langMatch && isDiagramCodeLanguage(langMatch[1])) {
