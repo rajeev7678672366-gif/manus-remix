@@ -1,3 +1,6 @@
+import { parseAppLaunchCommand } from '@/lib/androidAppLauncher';
+import { isAndroidNative } from '@/lib/android-native';
+import { toolRegistry } from '@/lib/toolFramework';
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { emitRobotLifecycleEvent } from '@/lib/robotStateMachine';
 import { robotVoiceSync } from '@/lib/robotVoiceSync';
@@ -572,6 +575,18 @@ export function VoiceCallModal({
         onVoiceExchangeComplete?.(query, replyClean);
       };
 
+      const appLaunchName = isAndroidNative() ? parseAppLaunchCommand(query) : null;
+      if (appLaunchName) {
+        const output = await toolRegistry.executeTool('open_android_app', { name: appLaunchName }, {
+          userId: 'usr_manus_default', androidLaunchUserCommand: query,
+        });
+        finalizeTurn(output.summary);
+        isProcessingRef.current = false;
+        isSpeakingRef.current = true;
+        setCallState('speaking');
+        sentenceQueueRef.current?.speakFull(output.summary);
+        return;
+      }
       // 1. Check voice-activated video search triggers before built-in navigation commands
       const voiceVideoTrigger = parseVoiceVideoSearchTrigger(query);
       const voiceVideoPayload = toVideoSearchQueryContextPayload(voiceVideoTrigger);

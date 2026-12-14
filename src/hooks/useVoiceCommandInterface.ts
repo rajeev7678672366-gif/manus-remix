@@ -1,3 +1,5 @@
+import { parseAppLaunchCommand } from '@/lib/androidAppLauncher';
+import { isAndroidNative } from '@/lib/android-native';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import type { ChatExportFormat } from '@/lib/chatExport';
@@ -203,6 +205,7 @@ export function resolveHandsFreeVoiceTranscript(rawTranscript: string):
   const trimmed = (rawTranscript || '').trim();
   if (!trimmed) return { kind: 'ignore' };
 
+  if (isAndroidNative() && parseAppLaunchCommand(trimmed)) return { kind: 'initiate_task', prompt: trimmed };
   const matched = matchVoiceCommand(trimmed);
   if (matched?.matched) {
     return { kind: 'command', command: matched };

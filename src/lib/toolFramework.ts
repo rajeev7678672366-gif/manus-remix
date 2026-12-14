@@ -1,3 +1,4 @@
+import { launchAndroidApp, parseAppLaunchCommand } from './androidAppLauncher';
 /**
  * Unified Tool Execution Framework for Deku AI
  * 
@@ -49,6 +50,8 @@ export interface ToolExecutionContext {
   isApprovalGranted?: boolean;
   approvalToken?: string;
   signal?: AbortSignal;
+  /** Exact user-submitted command, never a model-supplied tool argument. */
+  androidLaunchUserCommand?: string;
 }
 
 export interface ToolExecutionOutput {
@@ -305,6 +308,21 @@ class ToolRegistryService {
    * Built-in tool definitions
    */
   private registerCoreTools() {
+    this.register({
+      name: 'open_android_app',
+      displayName: 'Open Android app',
+      description: 'Open an installed Android app only in response to an explicit user launch command.',
+      category: 'android',
+      riskLevel: 'moderate',
+      parameters: { name: { type: 'string', description: 'Exact app label or package ID', required: true } },
+      handler: async (args, context) => {
+        const requested = context.androidLaunchUserCommand && parseAppLaunchCommand(context.androidLaunchUserCommand);
+        if (!requested || typeof args.name !== 'string' || requested !== args.name) {
+          return { success: false, summary: 'An explicit user app launch command is required.' };
+        }
+        return launchAndroidApp(requested);
+      },
+    });
     // 1. Calculator
     this.register({
       name: 'calculate',
