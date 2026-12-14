@@ -9,10 +9,10 @@
     "preview": "vite preview --host 0.0.0.0 --port 3000",
     "test": "vitest run",
     "lint": "tsc --noEmit",
-    "android:sync": "npm run build && cap sync android",
-    "android:add": "cap add android",
+    "android:sync": "npm run build && cap sync android && node scripts/configure-android-launcher.mjs",
+    "android:add": "cap add android && node scripts/configure-android-launcher.mjs",
     "android:open": "cap open android",
-    "android:debug": "npm run build && cap sync android && cd android && ./gradlew assembleDebug"
+    "android:debug": "npm run android:sync && cd android && ./gradlew assembleDebug"
   },
   "devDependencies": {
     "@capacitor/cli": "^7.4.3",

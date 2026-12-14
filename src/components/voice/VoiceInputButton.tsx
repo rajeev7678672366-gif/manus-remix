@@ -1,3 +1,5 @@
+import { parseAppLaunchCommand } from '@/lib/androidAppLauncher';
+import { isAndroidNative } from '@/lib/android-native';
 import React, { useState, useEffect, useRef } from 'react';
 import { MicOff, ExternalLink, Phone, Camera, Smartphone } from 'lucide-react';
 import { Mic } from 'pulsoicon-react';
@@ -546,7 +548,7 @@ export function VoiceInputButton({
           }
 
           // Check for workspace navigation, task initiation, and voice/device commands
-          const cmd = matchVoiceCommand(finalTranscript.trim());
+          const cmd = isAndroidNative() && parseAppLaunchCommand(transcript) ? null : matchVoiceCommand(finalTranscript.trim());
           if (cmd && cmd.matched) {
             const isWorkspaceCommand =
               cmd.action === 'workspace_navigate' ||

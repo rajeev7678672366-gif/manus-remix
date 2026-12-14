@@ -1,3 +1,6 @@
+import { isAndroidNative } from '@/lib/android-native';
+import { parseAppLaunchCommand } from '@/lib/androidAppLauncher';
+import { toolRegistry } from '@/lib/toolFramework';
 import { useState, useCallback, useMemo, useEffect, useRef } from 'react';
 import { useAgent, Agent, webSearch, sandboxTools, fetchUrl, useBlinkAuth } from '@blinkdotnew/react';
 import {
@@ -2093,8 +2096,9 @@ export function useAgentTask() {
       }).catch(err => console.warn('Failed to save user message to DB:', err));
     }
 
+    const appLaunchName = isAndroidNative() ? parseAppLaunchCommand(content) : null;
     const isVideoSearch = parseVoiceVideoSearchTrigger(content).triggered;
-    const cmd = isVideoSearch ? null : matchVoiceCommand(content);
+    const cmd = isVideoSearch || appLaunchName ? null : matchVoiceCommand(content);
     const isRecursiveTaskInitiation =
       cmd?.action === 'workspace_task' && cmd.parameters?.taskAction === 'initiate_task';
     if (cmd && cmd.matched && !isRecursiveTaskInitiation) {
@@ -2107,6 +2111,15 @@ export function useAgentTask() {
 
     const runSendLifecycle = async () => {
       try {
+        if (appLaunchName) {
+          const output = await toolRegistry.executeTool('open_android_app', { name: appLaunchName }, {
+            userId: user?.id || 'usr_manus_default',
+            conversationId: activeId || undefined,
+            androidLaunchUserCommand: content,
+          });
+          if (activeRequestIdRef.current === reqId) finalizeRequestTurn(reqId, activeId, output.summary);
+          return;
+        }
         // Strip embedded base64 image data before running connector regexes / RAG enrichment
         // so multi-kilobyte base64 strings never stall main-thread text processing.
         const textWithoutImagePayload = content.replace(/\[IMAGE_DATA_URL:[^\]]+\]\n?/gi, '').trim();
@@ -2749,7 +2762,8 @@ export function useAgentTask() {
       }
     }
 
-    const toolIntent = !isSimple ? detectToolIntent(prompt) : null;
+    const appLaunchName = isAndroidNative() ? parseAppLaunchCommand(prompt) : null;
+    const toolIntent = !appLaunchName && !isSimple ? detectToolIntent(prompt) : null;
     if (toolIntent) {
       if (toolIntent.status !== 'connected') {
         handleConnectorError(toolIntent.connectorId, null, {
@@ -2781,7 +2795,7 @@ export function useAgentTask() {
     setSteps(initialSteps);
 
     const isVideoSearch = parseVoiceVideoSearchTrigger(prompt).triggered;
-    const cmd = isVideoSearch ? null : matchVoiceCommand(prompt);
+    const cmd = isVideoSearch || appLaunchName ? null : matchVoiceCommand(prompt);
     const isRecursiveTaskInitiation =
       cmd?.action === 'workspace_task' && cmd.parameters?.taskAction === 'initiate_task';
     if (cmd && cmd.matched && !isRecursiveTaskInitiation) {
@@ -2799,6 +2813,14 @@ export function useAgentTask() {
     }
 
     try {
+      if (appLaunchName) {
+        const output = await toolRegistry.executeTool('open_android_app', { name: appLaunchName }, {
+          userId: user?.id || 'usr_manus_default', conversationId: newTaskId,
+          androidLaunchUserCommand: prompt,
+        });
+        if (activeRequestIdRef.current === reqId) finalizeRequestTurn(reqId, newTaskId, output.summary);
+        return newTaskId;
+      }
       // Persist explicit long-term memory requests first so confirmation appears ONLY after
       // real persistence succeeds and the newly saved memory is available in prompt context.
       const activeMemoryUserId = auth?.currentUser?.uid || user?.id || 'usr_manus_default';

@@ -42,7 +42,7 @@ jobs:
         run: npm run build
 
       - name: Generate Android project
-        run: npx cap add android
+        run: npm run android:add
 
       - name: Add runtime permission declarations
         shell: bash
