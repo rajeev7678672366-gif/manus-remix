@@ -67,6 +67,14 @@ vi.mock('../src/lib/toolFramework', () => {
       riskLevel: 'privileged',
       parameters: { command: { type: 'string', description: 'Command', required: true } },
     },
+    launch_android_app: {
+      name: 'launch_android_app',
+      displayName: 'Launch Android app',
+      description: 'Open an installed Android app after an explicit user launch command.',
+      category: 'android',
+      riskLevel: 'moderate',
+      parameters: { app_name: { type: 'string', description: 'App name', required: true } },
+    },
   };
   const executeTool = vi.fn();
   return {
@@ -514,5 +522,98 @@ describe('Agent tool loop: step summary', () => {
     expect(summary).toContain('1. sandbox_create — Created sandbox');
     expect(summary).toContain('2. terminal_execute (failed) — Command failed');
     expect(summary).toContain('Tools used: sandbox_create, terminal_execute');
+  });
+});
+
+
+describe('Agent tool loop: Android app launch tool', () => {
+  it('is whitelisted and exposed with its app_name schema', () => {
+    expect(AGENT_TOOL_LOOP_WHITELIST).toContain('launch_android_app');
+    const declaration = getWhitelistedToolDeclarations().find((d) => d.name === 'launch_android_app') as any;
+    expect(declaration).toBeDefined();
+    expect(declaration.parameters.properties.app_name).toBeDefined();
+    expect(declaration.parameters.required).toContain('app_name');
+  });
+
+  it('passes the exact user command through to the tool context', async () => {
+    executeTool.mockResolvedValue({
+      success: true,
+      summary: 'Opened YouTube.',
+      data: {
+        success: true,
+        status: 'launched',
+        app_name: 'YouTube',
+        package_name: 'com.google.android.youtube',
+        error: null,
+      },
+    });
+    postTurn
+      .mockImplementationOnce(toolTurn([
+        { name: 'launch_android_app', args: { app_name: 'YouTube' }, callId: 'call_launch' },
+      ]))
+      .mockImplementationOnce(textTurn('YouTube is now open.'));
+
+    const result = await runAgentLoop({
+      prompt: 'Open YouTube',
+      userId: 'usr_test',
+      conversationId: 'conv_1',
+      taskId: 'task_1',
+      androidLaunchUserCommand: 'Open YouTube',
+    });
+
+    expect(executeTool).toHaveBeenCalledTimes(1);
+    expect(executeTool.mock.calls[0][0]).toBe('launch_android_app');
+    expect(executeTool.mock.calls[0][1]).toEqual({ app_name: 'YouTube' });
+    expect(executeTool.mock.calls[0][2].androidLaunchUserCommand).toBe('Open YouTube');
+
+    // The real launch result is fed back to the model on the next step.
+    const nextBody = postTurn.mock.calls[1][0];
+    expect(nextBody.toolResults).toHaveLength(1);
+    expect(nextBody.toolResults[0].name).toBe('launch_android_app');
+    expect(nextBody.toolResults[0].result).toContain('com.google.android.youtube');
+    expect(result.text).toBe('YouTube is now open.');
+    expect(result.toolNames).toEqual(['launch_android_app']);
+  });
+
+  it('omits the user command when the caller did not provide one', async () => {
+    executeTool.mockResolvedValue({ success: false, error: 'UNTRUSTED_SOURCE', summary: 'An explicit user app launch command is required.' });
+    postTurn
+      .mockImplementationOnce(toolTurn([
+        { name: 'launch_android_app', args: { app_name: 'Settings' }, callId: 'call_x' },
+      ]))
+      .mockImplementationOnce(textTurn('I need you to ask me directly.'));
+
+    const result = await runAgentLoop({ prompt: 'do the thing', userId: 'usr_test' });
+
+    expect(executeTool).toHaveBeenCalledTimes(1);
+    expect(executeTool.mock.calls[0][2].androidLaunchUserCommand).toBeUndefined();
+    const nextBody = postTurn.mock.calls[1][0];
+    expect(nextBody.toolResults[0].result).toContain('UNTRUSTED_SOURCE');
+    expect(result.steps[0].status).toBe('failed');
+  });
+
+  it('reports a failed launch result to the model instead of claiming success', async () => {
+    executeTool.mockResolvedValue({
+      success: false,
+      error: 'NOT_INSTALLED',
+      summary: "Snapchat isn't installed on this device. It was not opened.",
+      data: { success: false, status: 'not_installed', app_name: null, package_name: null, error: 'NOT_INSTALLED' },
+    });
+    postTurn
+      .mockImplementationOnce(toolTurn([
+        { name: 'launch_android_app', args: { app_name: 'Snapchat' }, callId: 'call_snap' },
+      ]))
+      .mockImplementationOnce(textTurn("Snapchat isn't installed."));
+
+    const result = await runAgentLoop({
+      prompt: 'Open Snapchat',
+      userId: 'usr_test',
+      androidLaunchUserCommand: 'Open Snapchat',
+    });
+
+    const failedResult = postTurn.mock.calls[1][0].toolResults[0];
+    expect(failedResult.isError).toBe(true);
+    expect(failedResult.result).toContain('not_installed');
+    expect(result.steps[0].status).toBe('failed');
   });
 });
