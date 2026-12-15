@@ -1,6 +1,4 @@
-import { parseAppLaunchCommand } from '@/lib/androidAppLauncher';
-import { isAndroidNative } from '@/lib/android-native';
-import { toolRegistry } from '@/lib/toolFramework';
+import { classifyAndroidAppDirectRequest, runAndroidAppLaunchShortcut } from '@/lib/androidAppLaunchShortcut';
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { emitRobotLifecycleEvent } from '@/lib/robotStateMachine';
 import { robotVoiceSync } from '@/lib/robotVoiceSync';
@@ -575,17 +573,19 @@ export function VoiceCallModal({
         onVoiceExchangeComplete?.(query, replyClean);
       };
 
-      const appLaunchName = isAndroidNative() ? parseAppLaunchCommand(query) : null;
-      if (appLaunchName) {
-        const output = await toolRegistry.executeTool('open_android_app', { name: appLaunchName }, {
-          userId: 'usr_manus_default', androidLaunchUserCommand: query,
+      const androidAppDirect = classifyAndroidAppDirectRequest(query);
+      if (androidAppDirect) {
+        const appSummary = await runAndroidAppLaunchShortcut(query, {
+          userId: activeUserId,
         });
-        finalizeTurn(output.summary);
-        isProcessingRef.current = false;
-        isSpeakingRef.current = true;
-        setCallState('speaking');
-        sentenceQueueRef.current?.speakFull(output.summary);
-        return;
+        if (appSummary) {
+          finalizeTurn(appSummary);
+          isProcessingRef.current = false;
+          isSpeakingRef.current = true;
+          setCallState('speaking');
+          sentenceQueueRef.current?.speakFull(appSummary);
+          return;
+        }
       }
       // 1. Check voice-activated video search triggers before built-in navigation commands
       const voiceVideoTrigger = parseVoiceVideoSearchTrigger(query);
@@ -600,7 +600,7 @@ export function VoiceCallModal({
       }
 
       // 1b. Check built-in voice commands (open website / device controls)
-      const voiceCmd = voiceVideoTrigger.triggered ? null : matchVoiceCommand(query);
+      const voiceCmd = voiceVideoTrigger.triggered || androidAppDirect ? null : matchVoiceCommand(query);
       if (voiceCmd?.matched) {
         void executeAndLogVoiceCommand(voiceCmd, {
           transcript: query,

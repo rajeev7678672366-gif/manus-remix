@@ -34,6 +34,9 @@ export const AGENT_TOOL_LOOP_WHITELIST: readonly string[] = [
   'filesystem_write',
   'preview_start',
   'rag_semantic_search',
+  // Android app launching: the handler itself re-verifies the original user
+  // command before anything is opened, so exposing it to the model is safe.
+  'launch_android_app',
 ];
 
 export const AGENT_TOOL_LOOP_LIMITS = {
@@ -101,6 +104,12 @@ export interface RunAgentLoopParams {
   maxSteps?: number;
   signal?: AbortSignal;
   onEvent?: (event: AgentLoopEvent) => void;
+  /**
+   * Exact text of the current user turn. Required for tools that re-verify the
+   * user's original request (launch_android_app) so a model-supplied argument
+   * can never trigger a privileged action on its own.
+   */
+  androidLaunchUserCommand?: string;
 }
 
 interface PendingToolCall {
@@ -540,6 +549,7 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
         conversationId: params.conversationId,
         taskId: params.taskId,
         signal: totalController.signal,
+        ...(params.androidLaunchUserCommand ? { androidLaunchUserCommand: params.androidLaunchUserCommand } : {}),
       };
 
       output = await toolRegistry.executeTool(call.name, call.args, context);

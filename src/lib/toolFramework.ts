@@ -1,4 +1,10 @@
-import { launchAndroidApp, parseAppLaunchCommand } from './androidAppLauncher';
+import {
+  launchAndroidAppDetailed,
+  nextAppLaunchCommandId,
+  parseAppLaunchRequest,
+  type AppLaunchToolResult,
+} from './androidAppLauncher';
+import { APP_LAUNCH_USER_ERRORS } from './androidAppToolResult';
 /**
  * Unified Tool Execution Framework for Deku AI
  * 
@@ -308,20 +314,143 @@ class ToolRegistryService {
    * Built-in tool definitions
    */
   private registerCoreTools() {
+    const launchAndroidAppToolHandler = async (
+      args: Record<string, any>,
+      context: ToolExecutionContext
+    ): Promise<ToolExecutionOutput> => {
+      const suppliedName = typeof args.app_name === 'string'
+        ? args.app_name
+        : typeof args.name === 'string'
+          ? args.name
+          : '';
+      const requestedName = suppliedName.trim();
+      if (!requestedName) {
+        return {
+          success: false,
+          error: 'INVALID_ARGUMENT',
+          summary: APP_LAUNCH_USER_ERRORS.INVALID_ARGUMENT,
+          data: {
+            success: false,
+            status: 'invalid_request',
+            app_name: null,
+            package_name: null,
+            error: 'INVALID_ARGUMENT',
+          },
+        };
+      }
+      // The model-supplied argument is never trusted on its own. The original
+      // user command must itself be an explicit launch for the same app.
+      const userCommand = typeof context.androidLaunchUserCommand === 'string'
+        ? context.androidLaunchUserCommand
+        : '';
+      if (!userCommand.trim()) {
+        return {
+          success: false,
+          error: 'UNTRUSTED_SOURCE',
+          summary: APP_LAUNCH_USER_ERRORS.UNTRUSTED_SOURCE,
+          data: {
+            success: false,
+            status: 'invalid_request',
+            app_name: requestedName,
+            package_name: null,
+            error: 'UNTRUSTED_SOURCE',
+          },
+        };
+      }
+      const parsed = parseAppLaunchRequest(userCommand);
+      if (parsed.kind === 'info') {
+        return {
+          success: false,
+          error: 'INFO_REQUEST',
+          summary: APP_LAUNCH_USER_ERRORS.INFO_REQUEST,
+          data: {
+            success: false,
+            status: 'not_launched',
+            app_name: parsed.appName,
+            package_name: null,
+            error: 'INFO_REQUEST',
+          },
+        };
+      }
+      if (parsed.kind !== 'launch') {
+        return {
+          success: false,
+          error: 'APP_NAME_MISMATCH',
+          summary: APP_LAUNCH_USER_ERRORS.MISSING_COMMAND,
+          data: {
+            success: false,
+            status: 'invalid_request',
+            app_name: requestedName,
+            package_name: null,
+            error: 'APP_NAME_MISMATCH',
+          },
+        };
+      }
+      const normalize = (value: string) =>
+        value.trim().normalize('NFKC').toLowerCase().replace(/[\p{P}\p{S}]+/gu, ' ').replace(/\s+/g, ' ').trim();
+      const requestedNorm = normalize(parsed.appName);
+      const suppliedNorm = normalize(requestedName);
+      if (
+        requestedNorm !== suppliedNorm &&
+        !requestedNorm.includes(suppliedNorm) &&
+        !suppliedNorm.includes(requestedNorm)
+      ) {
+        return {
+          success: false,
+          error: 'APP_NAME_MISMATCH',
+          summary: APP_LAUNCH_USER_ERRORS.APP_NAME_MISMATCH,
+          data: {
+            success: false,
+            status: 'invalid_request',
+            app_name: requestedName,
+            package_name: null,
+            error: 'APP_NAME_MISMATCH',
+          },
+        };
+      }
+
+      const result: AppLaunchToolResult = await launchAndroidAppDetailed(parsed.appName, {
+        userCommand,
+        commandId: nextAppLaunchCommandId(),
+      });
+      return {
+        success: result.success,
+        summary: result.summary,
+        ...(result.success ? {} : { error: result.errorCode || result.data.error || 'LAUNCH_FAILED' }),
+        data: result.data,
+      };
+    };
+
+    this.register({
+      name: 'launch_android_app',
+      displayName: 'Launch Android app',
+      description:
+        'Open an installed Android app on the user\'s phone. Call only when the user explicitly asks to open, launch or start an app (for example "Open YouTube", "YouTube kholo"). Never use it to answer questions about an app. Pass the app name the user said.',
+      category: 'android',
+      riskLevel: 'moderate',
+      parameters: {
+        app_name: {
+          type: 'string',
+          description: 'The name of the app the user asked to open, e.g. YouTube, WhatsApp, Chrome.',
+          required: true,
+        },
+      },
+      handler: launchAndroidAppToolHandler,
+    });
+
+    // Backward-compatible alias kept for older saved flows that call the
+    // original tool name with `{ name }`.
     this.register({
       name: 'open_android_app',
       displayName: 'Open Android app',
       description: 'Open an installed Android app only in response to an explicit user launch command.',
       category: 'android',
       riskLevel: 'moderate',
-      parameters: { name: { type: 'string', description: 'Exact app label or package ID', required: true } },
-      handler: async (args, context) => {
-        const requested = context.androidLaunchUserCommand && parseAppLaunchCommand(context.androidLaunchUserCommand);
-        if (!requested || typeof args.name !== 'string' || requested !== args.name) {
-          return { success: false, summary: 'An explicit user app launch command is required.' };
-        }
-        return launchAndroidApp(requested);
+      parameters: {
+        name: { type: 'string', description: 'Exact app label or package ID', required: true },
+        app_name: { type: 'string', description: 'Optional alias for the app name.' },
       },
+      handler: launchAndroidAppToolHandler,
     });
     // 1. Calculator
     this.register({

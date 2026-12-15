@@ -1,5 +1,4 @@
-import { parseAppLaunchCommand } from '@/lib/androidAppLauncher';
-import { isAndroidNative } from '@/lib/android-native';
+import { classifyAndroidAppDirectRequest } from '@/lib/androidAppLaunchShortcut';
 import React, { useState, useEffect, useRef } from 'react';
 import { MicOff, ExternalLink, Phone, Camera, Smartphone } from 'lucide-react';
 import { Mic } from 'pulsoicon-react';
@@ -547,8 +546,11 @@ export function VoiceInputButton({
             return;
           }
 
-          // Check for workspace navigation, task initiation, and voice/device commands
-          const cmd = isAndroidNative() && parseAppLaunchCommand(transcript) ? null : matchVoiceCommand(finalTranscript.trim());
+          // Check for workspace navigation, task initiation, and voice/device commands.
+          // Android app launch / app-info requests must reach the local app launcher,
+          // not a workspace command that happens to share the word "open".
+          const isAndroidAppRequest = classifyAndroidAppDirectRequest(transcript) !== null;
+          const cmd = isAndroidAppRequest ? null : matchVoiceCommand(finalTranscript.trim());
           if (cmd && cmd.matched) {
             const isWorkspaceCommand =
               cmd.action === 'workspace_navigate' ||

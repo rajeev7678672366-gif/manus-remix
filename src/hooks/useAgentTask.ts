@@ -1,5 +1,4 @@
-import { isAndroidNative } from '@/lib/android-native';
-import { parseAppLaunchCommand } from '@/lib/androidAppLauncher';
+import { classifyAndroidAppDirectRequest, runAndroidAppLaunchShortcut } from '@/lib/androidAppLaunchShortcut';
 import { toolRegistry } from '@/lib/toolFramework';
 import { useState, useCallback, useMemo, useEffect, useRef } from 'react';
 import { useAgent, Agent, webSearch, sandboxTools, fetchUrl, useBlinkAuth } from '@blinkdotnew/react';
@@ -749,6 +748,11 @@ export function useAgentTask() {
     - Use tables only when comparing multiple items; preserve accurate facts and never use emojis as a substitute for explanation.
     - Do not invent stickers or claim to render animated media unless a supported image/sticker renderer and asset are actually available.
 
+    ANDROID APP LAUNCHING:
+    - On Android, explicit user commands to open an app (for example "Open YouTube", "YouTube kholo", "WhatsApp chalao") are executed natively on the device. When a launch tool is available, call launch_android_app with the app name the user actually said.
+    - Never call launch_android_app for questions or information requests about an app ("Is YouTube installed?", "Tell me about Instagram"). Those are answered normally.
+    - Never invent an app name. Never claim an app was opened unless the tool result confirms success, and do not mention package names in normal replies.
+
     RESPONSE GENERATION & ANSWER QUALITY LOGIC:
     1. First identify the user's actual intent, requested output, constraints, language, and whether the message is a follow-up. Answer the latest request—not an earlier or merely related question.
     2. Give the useful answer first. For simple questions, be direct and concise; for complex tasks, use clear sections, steps, examples, or a table only when it improves understanding.
@@ -1250,6 +1254,7 @@ export function useAgentTask() {
         mode: currentTaskRef.current?.options?.mode === 'work' ? 'work' : 'chat',
         maxSteps: 6,
         signal: controller.signal,
+        androidLaunchUserCommand: promptText,
         onEvent: (event) => {
           if (event.type === 'text-delta') {
             if (!announcedStart) {
@@ -2096,9 +2101,9 @@ export function useAgentTask() {
       }).catch(err => console.warn('Failed to save user message to DB:', err));
     }
 
-    const appLaunchName = isAndroidNative() ? parseAppLaunchCommand(content) : null;
+    const androidAppDirect = classifyAndroidAppDirectRequest(content) !== null;
     const isVideoSearch = parseVoiceVideoSearchTrigger(content).triggered;
-    const cmd = isVideoSearch || appLaunchName ? null : matchVoiceCommand(content);
+    const cmd = isVideoSearch || androidAppDirect ? null : matchVoiceCommand(content);
     const isRecursiveTaskInitiation =
       cmd?.action === 'workspace_task' && cmd.parameters?.taskAction === 'initiate_task';
     if (cmd && cmd.matched && !isRecursiveTaskInitiation) {
@@ -2111,14 +2116,15 @@ export function useAgentTask() {
 
     const runSendLifecycle = async () => {
       try {
-        if (appLaunchName) {
-          const output = await toolRegistry.executeTool('open_android_app', { name: appLaunchName }, {
+        if (androidAppDirect) {
+          const summary = await runAndroidAppLaunchShortcut(content, {
             userId: user?.id || 'usr_manus_default',
             conversationId: activeId || undefined,
-            androidLaunchUserCommand: content,
           });
-          if (activeRequestIdRef.current === reqId) finalizeRequestTurn(reqId, activeId, output.summary);
-          return;
+          if (summary) {
+            if (activeRequestIdRef.current === reqId) finalizeRequestTurn(reqId, activeId, summary);
+            return;
+          }
         }
         // Strip embedded base64 image data before running connector regexes / RAG enrichment
         // so multi-kilobyte base64 strings never stall main-thread text processing.
@@ -2356,6 +2362,15 @@ export function useAgentTask() {
     const runEditLifecycle = async () => {
       try {
         const textWithoutImagePayload = editedContent.replace(/\[IMAGE_DATA_URL:[^\]]+\]\n?/gi, '').trim();
+
+        const editedSummary = await runAndroidAppLaunchShortcut(textWithoutImagePayload, {
+          userId: auth?.currentUser?.uid || user?.id || 'usr_manus_default',
+          conversationId: activeId || undefined,
+        });
+        if (editedSummary) {
+          if (activeRequestIdRef.current === reqId) finalizeRequestTurn(reqId, activeId, editedSummary);
+          return;
+        }
 
         const activeMemoryUserId = auth?.currentUser?.uid || user?.id || 'usr_manus_default';
         await captureAndAttachUserMemory({
@@ -2762,8 +2777,8 @@ export function useAgentTask() {
       }
     }
 
-    const appLaunchName = isAndroidNative() ? parseAppLaunchCommand(prompt) : null;
-    const toolIntent = !appLaunchName && !isSimple ? detectToolIntent(prompt) : null;
+    const androidAppDirect = classifyAndroidAppDirectRequest(prompt) !== null;
+    const toolIntent = !androidAppDirect && !isSimple ? detectToolIntent(prompt) : null;
     if (toolIntent) {
       if (toolIntent.status !== 'connected') {
         handleConnectorError(toolIntent.connectorId, null, {
@@ -2795,7 +2810,7 @@ export function useAgentTask() {
     setSteps(initialSteps);
 
     const isVideoSearch = parseVoiceVideoSearchTrigger(prompt).triggered;
-    const cmd = isVideoSearch || appLaunchName ? null : matchVoiceCommand(prompt);
+    const cmd = isVideoSearch || androidAppDirect ? null : matchVoiceCommand(prompt);
     const isRecursiveTaskInitiation =
       cmd?.action === 'workspace_task' && cmd.parameters?.taskAction === 'initiate_task';
     if (cmd && cmd.matched && !isRecursiveTaskInitiation) {
@@ -2813,13 +2828,15 @@ export function useAgentTask() {
     }
 
     try {
-      if (appLaunchName) {
-        const output = await toolRegistry.executeTool('open_android_app', { name: appLaunchName }, {
-          userId: user?.id || 'usr_manus_default', conversationId: newTaskId,
-          androidLaunchUserCommand: prompt,
+      if (androidAppDirect) {
+        const summary = await runAndroidAppLaunchShortcut(prompt, {
+          userId: user?.id || 'usr_manus_default',
+          conversationId: newTaskId || undefined,
         });
-        if (activeRequestIdRef.current === reqId) finalizeRequestTurn(reqId, newTaskId, output.summary);
-        return newTaskId;
+        if (summary) {
+          if (activeRequestIdRef.current === reqId) finalizeRequestTurn(reqId, newTaskId, summary);
+          return newTaskId;
+        }
       }
       // Persist explicit long-term memory requests first so confirmation appears ONLY after
       // real persistence succeeds and the newly saved memory is available in prompt context.

@@ -1,5 +1,3 @@
-import { parseAppLaunchCommand } from '@/lib/androidAppLauncher';
-import { isAndroidNative } from '@/lib/android-native';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import type { ChatExportFormat } from '@/lib/chatExport';
@@ -24,6 +22,7 @@ import {
   extractTranscriptFromResults,
   isSpeechRecognitionSupported,
 } from '@/components/voice/VoiceInputButton';
+import { classifyAndroidAppDirectRequest } from '@/lib/androidAppLaunchShortcut';
 
 export const VOICE_COMMAND_TOGGLE_EVENT = 'manus_toggle_voice_command_mode';
 export const VOICE_COMMAND_START_EVENT = 'manus_start_voice_command_mode';
@@ -205,7 +204,11 @@ export function resolveHandsFreeVoiceTranscript(rawTranscript: string):
   const trimmed = (rawTranscript || '').trim();
   if (!trimmed) return { kind: 'ignore' };
 
-  if (isAndroidNative() && parseAppLaunchCommand(trimmed)) return { kind: 'initiate_task', prompt: trimmed };
+  // Android app launch commands and install-status questions bypass workspace
+  // commands and are handled locally on-device once the task starts.
+  const androidAppDirect = classifyAndroidAppDirectRequest(trimmed) !== null;
+  if (androidAppDirect) return { kind: 'initiate_task', prompt: trimmed };
+
   const matched = matchVoiceCommand(trimmed);
   if (matched?.matched) {
     return { kind: 'command', command: matched };
